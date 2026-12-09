@@ -1,0 +1,4 @@
+{
+  "extends": "../tsconfig.json",
+  "include": ["editor/**/*.tsx", "editor/**/*.mts", "../vendor/muya/src/types/*.d.ts"]
+}

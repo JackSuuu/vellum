@@ -1,0 +1,67 @@
+@import '../../src/renderer/src/vellum-todo.css';
+
+html:root {
+  color-scheme: light;
+  --paper: #ececee;
+  --ink: #2b2b2e;
+  --muted: #5f6068;
+  --accent: #5e6ad2;
+  --ink-3: #8b8c94;
+  --editor-area-width: 100%;
+  --editor-bg-color: var(--paper);
+  --editor-color: var(--ink);
+  --editor-color-80: var(--ink);
+  --editor-color-50: var(--muted);
+  --editor-color-30: color-mix(in srgb, var(--ink) 30%, var(--paper));
+  --editor-color-10: color-mix(in srgb, var(--ink) 10%, var(--paper));
+  --editor-color-04: color-mix(in srgb, var(--ink) 4%, var(--paper));
+  --theme-color: var(--accent);
+  --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
+  --accent-ring: color-mix(in srgb, var(--accent) 38%, transparent);
+  --selection-color: color-mix(in srgb, var(--theme-color) 25%, transparent);
+  --highlight-color: var(--selection-color);
+  --link-color: var(--accent);
+  --code-block-bg-color: var(--editor-color-04);
+  --input-bg-color: var(--editor-color-04);
+  --float-bg-color: var(--paper);
+  --float-border-color: var(--editor-color-10);
+  --float-hover-color: var(--editor-color-04);
+  --table-border-color: var(--editor-color-30);
+  --icon-color: var(--editor-color-50);
+  --button-bg-color: var(--paper);
+  --button-bg-color-hover: var(--editor-color-04);
+  --button-border: 1px solid var(--editor-color-10);
+  --float-shadow: 0 6px 24px #0002;
+}
+html:root[data-theme=dark] {
+  color-scheme: dark;
+  --paper: #1c1c20; --ink: #e8e8ed; --muted: #b9bac1; --accent: #8993ee; --ink-3: #92939e;
+}
+@media (prefers-color-scheme: dark) {
+  html:root[data-theme=system] {
+    color-scheme: dark;
+    --paper: #1c1c20; --ink: #e8e8ed; --muted: #b9bac1; --accent: #8993ee; --ink-3: #92939e;
+  }
+}
+html, body, #editor, .editor-host { margin: 0; min-height: 100vh; }
+body { background: var(--paper); color: var(--ink); -webkit-user-select: text; }
+#editor .mu-editor { font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+html[data-font=serif] #editor .mu-editor { font-family: Georgia, 'Songti SC', serif; }
+#editor .mu-container {
+  box-sizing: border-box; padding: 10px 22px 60px; min-height: 100vh;
+  max-width: calc(65ch + 44px); margin-inline: 0 auto; overflow-wrap: anywhere;
+}
+#editor .mu-container :is(h1, h2, h3) { letter-spacing: -.014em; }
+#editor .mu-container a { text-underline-offset: .19em; }
+/* WebKit uses a span; Chromium uses an input. Keep both renderers visually identical. */
+#editor .editor-host .mu-task-list { padding-inline-start: 30px; margin-inline-start: 0; }
+#editor .editor-host .mu-task-list-item > .mu-task-list-checkbox { box-sizing: border-box; }
+#editor .editor-host .mu-task-list-item > .mu-checkbox-checked ~ p {
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in srgb, var(--ink-3) 65%, transparent);
+  text-decoration-thickness: 1px;
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition-duration: 0s !important; }
+  #editor .mu-task-list-item > .mu-task-list-checkbox:active { transform: none; }
+}

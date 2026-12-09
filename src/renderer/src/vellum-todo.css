@@ -1,0 +1,83 @@
+/* --------------------------------------------------------- task list --- */
+/* Muya draws the checkbox as a two-pseudo-element dot. Redraw it as a light
+   outlined checkbox: a thin rounded square, muted when open, accent-coloured
+   with a tick that draws in when checked. */
+.editor-host li.mu-task-list-item > input.mu-task-list-checkbox,
+.editor-host li.mu-task-list-item > span.mu-task-list-checkbox {
+  top: calc(var(--mu-line-height, 1.6) * 0.5 * var(--mu-font-size, 16px) - 9px);
+  inset-inline-start: -27px;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  border: 1.5px solid color-mix(in srgb, var(--ink-3) 82%, transparent);
+  border-radius: 5px;
+  background: transparent;
+  box-shadow: none;
+  opacity: 0.7;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    border-color 150ms ease,
+    opacity 150ms ease,
+    background-color 150ms ease,
+    transform 100ms ease;
+}
+
+.editor-host li.mu-task-list-item > input.mu-task-list-checkbox::before,
+.editor-host li.mu-task-list-item > span.mu-task-list-checkbox::before {
+  display: none;
+  content: none;
+}
+
+.editor-host li.mu-task-list-item > input.mu-task-list-checkbox::after,
+.editor-host li.mu-task-list-item > span.mu-task-list-checkbox::after {
+  top: 3.5px;
+  left: 3.5px;
+  width: 8px;
+  height: 4.5px;
+  border: 1.75px solid var(--accent);
+  border-top: 0;
+  border-right: 0;
+  opacity: 0;
+  clip-path: inset(0 100% 0 0);
+  transform: rotate(-45deg);
+  transform-origin: center;
+  transition:
+    opacity 100ms ease,
+    clip-path 180ms ease;
+}
+
+.editor-host li.mu-task-list-item > input.mu-task-list-checkbox:hover,
+.editor-host li.mu-task-list-item > span.mu-task-list-checkbox:hover {
+  opacity: 0.85;
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--ink-3));
+}
+
+.editor-host li.mu-task-list-item > input.mu-task-list-checkbox:active,
+.editor-host li.mu-task-list-item > span.mu-task-list-checkbox:active {
+  transform: scale(0.94);
+}
+
+.editor-host li.mu-task-list-item > input.mu-task-list-checkbox:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+.editor-host li.mu-task-list-item > input.mu-checkbox-checked,
+.editor-host li.mu-task-list-item > span.mu-checkbox-checked {
+  opacity: 1;
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.editor-host li.mu-task-list-item > input.mu-checkbox-checked::after,
+.editor-host li.mu-task-list-item > span.mu-checkbox-checked::after {
+  opacity: 1;
+  clip-path: inset(0);
+}
+
+.editor-host li.mu-task-list-item > input.mu-checkbox-checked ~ p {
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in srgb, var(--ink-3) 65%, transparent);
+  text-decoration-thickness: 1px;
+}

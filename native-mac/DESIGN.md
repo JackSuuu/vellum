@@ -1,0 +1,12 @@
+# Vellum Native · Original Vellum UI
+
+The original React Vellum and the provided screenshot are the visual source of truth. Native code replaces Electron’s window and storage, not the product’s visual identity.
+
+- Keep a neutral gray frosted frame, a graphite dark mode, and Vellum’s periwinkle used as an accent, not as a page tint. Keep the three rounded toolbar buttons (notes, new note, settings), two date chips and location row, editor divider, and right-aligned word and saved indicators. Use the original 22 pt gutter and respect the existing serif/sans preference in the title and body.
+- Import `src/renderer/src/vellum-todo.css` in both editors. The original 18 px checkbox, 5 px radius, checkmark, tinted completion state and strike-through are not design variables for the native port. Adapt only engine differences such as WebKit’s `span` checkbox and per-level tab layout.
+- Keep date chips padded independently of AppKit’s image/text metrics: 10 pt at both ends, 6 pt between icon and label, and centered baselines. Keep an inline caret and normal selection in the title without drawing a focus rectangle or a field background.
+- Use system Liquid Glass for the toolbar control group on macOS 26 and newer, and a frosted/solid fallback on older releases or with reduced transparency. Glass belongs on controls and the chrome; a solid editor surface preserves legibility.
+- Edit timestamps in place with the same native date picker for start and end. Never pop a modal for these routine changes. End time clearing is explicit; Done and Cancel are not destructive substitutes. Keep the larger minimize control accessible and remove the traffic lights from the floating panel.
+- Use native Liquid Glass for the inline time card. Separate Date and Time, avoid exposed steppers, and keep validation in the card. Blend the editor and the behind-window blur layer independently so a real background bleeds through, with a solid reading mode in Settings and Reduce Transparency honored. Use the abstract double-stroke V in the app icon and a simplified monochrome mark in the menu bar.
+- Keep native search, keyboard navigation, autosave and motion accessibility. Preserve Markdown, templates, note folders and nesting; changes to presentation must not rewrite untouched notes.
+- Compare the rendered native app with the React reference and inspect the actual window. Test checked and unchecked rows, stacked indentation, dark mode, and long titles at minimum width.
