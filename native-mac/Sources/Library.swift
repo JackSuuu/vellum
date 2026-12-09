@@ -1,11 +1,25 @@
 import AppKit
 
+@MainActor private final class LibrarySurface: PaperSurface {
+    var trashSelection: (() -> Void)?
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        if event.keyCode == 51, modifiers == .command {
+            if !event.isARepeat { trashSelection?() }
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
 @MainActor final class Library: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
     let search = NSSearchField()
     let table = NSTableView()
     let empty = NSTextField(labelWithString: "No notes match your search")
     let summary = NSTextField(labelWithString: "")
-    var notes = [Note]() { didSet { if isViewLoaded { filter() } } }
+    var notes = [Note]() { didSet { if isViewLoaded { filter(keepSelection: true) } } }
+    var notice: String? { didSet { if isViewLoaded { filter(keepSelection: true) } } }
     private var results = [Note]()
     private var terms = [Substring]()
     var newest = true
@@ -15,7 +29,11 @@ import AppKit
     var close: (() -> Void)?
 
     override func loadView() {
-        let content = PaperSurface(PaperStyle.paper)
+        let content = LibrarySurface(PaperStyle.paper)
+        content.trashSelection = { [weak self] in
+            guard let self, self.results.indices.contains(self.table.selectedRow) else { return }
+            self.remove?(self.results[self.table.selectedRow])
+        }
         content.frame.size = NSSize(width: 390, height: 365)
         view = content
         search.placeholderString = "Find a note…"
@@ -98,8 +116,8 @@ import AppKit
             table.scrollRowToVisible(row)
         }
         empty.isHidden = !results.isEmpty
-        empty.stringValue = terms.isEmpty ? "No notes in this folder yet" : "No matches. Try a different word."
-        summary.stringValue = results.isEmpty ? "Esc  Close" : "\(results.count) \(results.count == 1 ? "note" : "notes")   ·   ↑ ↓ Select   ↵ Open"
+        empty.stringValue = notice ?? (terms.isEmpty ? "No notes in this folder yet" : "No matches. Try a different word.")
+        summary.stringValue = results.isEmpty ? "Esc  Close" : (notice ?? "\(results.count) \(results.count == 1 ? "note" : "notes")   ·   ↑ ↓ Select   ↵ Open   ⌘⌫ Trash")
     }
     func numberOfRows(in tableView: NSTableView) -> Int { results.count }
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {

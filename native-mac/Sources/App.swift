@@ -3,10 +3,22 @@ import AppKit
 @MainActor final class QuickPanel: NSPanel {
     var escape: (() -> Void)?
     var shortcut: ((String) -> Bool)?
+    var committingSwitch = false
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
     override func cancelOperation(_ sender: Any?) { escape?() }
+    override func sendEvent(_ event: NSEvent) {
+        if committingSwitch {
+            switch event.type {
+            case .keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown,
+                 .leftMouseDragged, .rightMouseDragged, .otherMouseDragged: return
+            default: break
+            }
+        }
+        super.sendEvent(event)
+    }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if committingSwitch { return true }
         let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
         if flags == .command, let key = event.charactersIgnoringModifiers?.lowercased(), shortcut?(key) == true { return true }
         return super.performKeyEquivalent(with: event)
@@ -20,7 +32,13 @@ import AppKit
     private let preferences: Preferences
     private let hotkey = GlobalHotkey()
     private var hotkeyActive = false
+    private let allowsGlobalShortcut: Bool
     private var vault: Vault?
+    private var libraryCache: (root: URL, notes: [Note])?
+    private var libraryRefresh: (root: URL, task: Task<Void, Never>)?
+    private var scanNotes: @Sendable (Vault) throws -> [Note] = { try $0.list() }
+    private var readSwitchNote: @Sendable (URL, Vault) -> Note? = { $1.readNote(at: $0) }
+    private var pendingSwitch: UUID?
     private var note: Note?
     private var key = ""
     private var dirty = false
@@ -57,7 +75,9 @@ import AppKit
     init(args: [String]) {
         func option(_ name: String) -> String? { args.firstIndex(of: name).flatMap { args.dropFirst($0 + 1).first } }
         test = args.contains("--self-test")
-        overrideVault = option("--vault").map { URL(fileURLWithPath: $0, isDirectory: true) }
+        let vaultOverride = option("--vault").map { URL(fileURLWithPath: $0, isDirectory: true) }
+        overrideVault = vaultOverride
+        allowsGlobalShortcut = !args.contains("--self-test") && (vaultOverride == nil || args.contains("--enable-global-shortcut"))
         screenshot = option("--screenshot")
         preferences = Preferences(isolated: test || overrideVault != nil)
         super.init()
@@ -78,7 +98,8 @@ import AppKit
             let menu = NSMenu(); menu.addItem(command("Show Vellum", #selector(reveal)))
             menu.addItem(command("New Note", #selector(newNote), "n")); menu.addItem(.separator())
             menu.addItem(command("Quit Vellum", #selector(quit), "q")); statusItem?.menu = menu
-            if overrideVault == nil {
+            // Sample launches are normally passive; opt in only for an explicit hotkey preview.
+            if allowsGlobalShortcut {
                 hotkey.action = { [weak self] in self?.toggleFromHotkey() }
                 hotkeyActive = hotkey.set(preferences.hotkey)
             }
@@ -360,9 +381,12 @@ import AppKit
         let notes = try next.list()
         let currentID = preferences.isolated ? nil : preferences.current
         let selected = try (notes.first { $0.id == currentID } ?? notes.first) ?? next.create(template: preferences.template, location: preferences.location)
+        popover.performClose(nil)
         let oldVault = vault; vault = next
         do { try await present(selected, inTitle: true) }
         catch { vault = oldVault; throw error }
+        libraryRefresh?.task.cancel(); libraryRefresh = nil
+        libraryCache = (next.root, notes.isEmpty ? [selected] : notes)
         if remember && !preferences.isolated { preferences.vaultPath = next.root.path }
     }
     private func pickFirstVault() async throws {
@@ -501,24 +525,66 @@ import AppKit
     }
     @objc private func findNotes() {
         if popover.isShown { popover.performClose(nil); restoreFocus(); return }
-        run {
-            try await self.flush()
-            guard let vault = self.vault else { try await self.pickFirstVault(); return }
-            self.library.currentID = self.note?.id
-            self.library.notes = try vault.list()
-            self.popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            self.popover.show(relativeTo: self.notesButton.bounds, of: self.notesButton, preferredEdge: .minY)
-            self.library.focusSearch()
+        guard let vault else { run { try await self.pickFirstVault() }; return }
+        library.currentID = note?.id
+        library.notes = libraryCache?.root == vault.root ? libraryCache?.notes ?? [] : []
+        library.notice = "Refreshing notes…"
+        popover.animates = !test && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        popover.show(relativeTo: notesButton.bounds, of: notesButton, preferredEdge: .minY)
+        library.focusSearch()
+        refreshLibrary(in: vault)
+    }
+    private func refreshLibrary(in vault: Vault) {
+        if libraryRefresh?.root == vault.root { return }
+        libraryRefresh?.task.cancel()
+        // Reading an iCloud placeholder can block in read(2); never do this on AppKit's thread.
+        let scan = scanNotes
+        let task = Task { [weak self] in
+            let result = await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    continuation.resume(returning: Result { try scan(vault) })
+                }
+            }
+            guard let self, !Task.isCancelled, self.vault?.root == vault.root else { return }
+            self.libraryRefresh = nil
+            switch result {
+            case .success(let notes):
+                self.libraryCache = (vault.root, notes)
+                self.library.notes = notes
+                self.library.notice = nil
+            case .failure:
+                self.library.notice = "Couldn’t refresh notes. Reopen to retry."
+            }
         }
+        libraryRefresh = (vault.root, task)
     }
     private func choose(_ entry: Note) {
         popover.performClose(nil)
+        pendingSwitch = nil
         if note?.id == entry.id { restoreFocus(); return }
-        run {
-            _ = self.window.makeFirstResponder(nil)
-            try await self.flush()
-            let fresh = try self.vault?.list().first { $0.id == entry.id }
-            if let fresh { try await self.present(fresh, inTitle: false) }
+        guard let vault, !busy else { return }
+        let request = UUID(), origin = key, reader = readSwitchNote
+        pendingSwitch = request
+        // Don't hold the save/quit lock during a potentially stalled iCloud read.
+        Task { [weak self] in
+            let fresh: Note? = await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    continuation.resume(returning: reader(entry.url, vault))
+                }
+            }
+            guard let self, self.pendingSwitch == request else { return }
+            self.pendingSwitch = nil
+            guard self.key == origin, self.vault?.root == vault.root else { return }
+            guard let fresh, fresh.id == entry.id else {
+                self.setStatus("Note moved or unavailable. Reopen search.", error: true); return
+            }
+            self.run {
+                self.window.committingSwitch = true
+                defer { self.window.committingSwitch = false; self.restoreFocus() }
+                _ = self.window.makeFirstResponder(nil)
+                try await self.flush()
+                try await self.present(fresh, inTitle: false)
+            }
         }
     }
     private func trash(_ entry: Note) {
@@ -625,8 +691,10 @@ import AppKit
         menu.addItem(command("Open iCloud Vault…", #selector(iCloudVault)))
         menu.addItem(.separator())
         let pin = command("Keep on Top", #selector(togglePin)); pin.state = preferences.pinned ? .on : .off; menu.addItem(pin)
-        let auto = command("New Note on Global Shortcut", #selector(toggleAuto)); auto.state = preferences.newOnHotkey ? .on : .off; menu.addItem(auto)
-        menu.addItem(command(hotkeyActive ? "Global Shortcut (\(preferences.hotkey))…" : "Set Global Shortcut…", #selector(changeHotkey)))
+        if allowsGlobalShortcut {
+            let auto = command("New Note on Global Shortcut", #selector(toggleAuto)); auto.state = preferences.newOnHotkey ? .on : .off; menu.addItem(auto)
+            menu.addItem(command(hotkeyActive ? "Global Shortcut (\(preferences.hotkey))…" : "Set Global Shortcut…", #selector(changeHotkey)))
+        }
         let appearance = NSMenuItem(title: "Appearance", action: nil, keyEquivalent: ""); let styles = NSMenu()
         for theme in ["system", "light", "dark"] {
             let item = command(theme.capitalized, #selector(changeTheme(_:))); item.representedObject = theme
@@ -638,6 +706,7 @@ import AppKit
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: menuButton.bounds.height + 3), in: menuButton)
     }
     @objc private func changeHotkey() {
+        guard allowsGlobalShortcut else { return }
         let field = NSTextField(string: preferences.hotkey); field.frame = NSRect(x: 0, y: 0, width: 280, height: 24)
         let alert = NSAlert(); alert.messageText = "Global shortcut"; alert.informativeText = "For example: Command+Shift+. or Option+N."
         alert.accessoryView = field; alert.addButton(withTitle: "Save"); alert.addButton(withTitle: "Cancel")
@@ -744,10 +813,54 @@ import AppKit
         _ = library.control(library.search, textView: navigator, doCommandBy: #selector(NSResponder.moveDown(_:)))
         _ = library.control(library.search, textView: navigator, doCommandBy: #selector(NSResponder.insertNewline(_:)))
         try check(openedID == original.id, "Down and Return can open a body-only match")
+        let remove = library.remove
+        var removedID: String?
+        library.remove = { removedID = $0.id }
+        popover.animates = false
+        popover.show(relativeTo: notesButton.bounds, of: notesButton, preferredEdge: .minY)
+        guard let searchWindow = library.view.window,
+              let shortcut = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+                                             windowNumber: searchWindow.windowNumber, context: nil, characters: "\u{7f}", charactersIgnoringModifiers: "\u{7f}", isARepeat: false, keyCode: 51) else {
+            throw NSError(domain: "Library shortcut smoke test setup", code: 1)
+        }
+        searchWindow.makeFirstResponder(library.search)
+        NSApp.sendEvent(shortcut)
+        try check(removedID == original.id && library.search.stringValue == "acoustics", "Command-Backspace requests Trash for the selected note, not search text")
+        removedID = nil
+        searchWindow.makeFirstResponder(library.table)
+        NSApp.sendEvent(shortcut)
+        try check(removedID == original.id, "Command-Backspace works with the results table focused")
         library.search.stringValue = "no such note xyz"
         library.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: library.search))
         try check(library.numberOfRows(in: library.table) == 0 && !library.empty.isHidden, "Search shows an explicit no-results state")
+        removedID = nil
+        NSApp.sendEvent(shortcut)
+        try check(removedID == nil, "Command-Backspace with no matching note does not request Trash")
+        popover.performClose(nil)
+        library.remove = remove
         library.open = open
+
+        let realScan = scanNotes
+        scanNotes = { vault in
+            Thread.sleep(forTimeInterval: 0.4)
+            return try realScan(vault)
+        }
+        findNotes()
+        try check(popover.isShown, "Command-K opens the picker immediately without awaiting a save or vault scan")
+        try await Task.sleep(nanoseconds: 70_000_000)
+        try check(library.notice == "Refreshing notes…", "Picker is interactive while its background scan is pending")
+        findNotes()
+        try check(!popover.isShown, "Command-K closes the picker while a slow disk read is pending")
+        findNotes()
+        library.search.stringValue = "no such note xyz"
+        library.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: library.search))
+        await libraryRefresh?.task.value
+        try check(library.search.stringValue == "no such note xyz" && library.numberOfRows(in: library.table) == 0,
+                  "Background refresh respects the current search query")
+        library.focusSearch()
+        try check(library.notice == nil && library.numberOfRows(in: library.table) > 0, "Background scan populates the open picker")
+        popover.performClose(nil)
+        scanNotes = realScan
 
         let nested = """
             Small ideas to carry into next week.
@@ -993,14 +1106,39 @@ import AppKit
                 const second = document.querySelector('.editor-host').getAnimations()[0];
                 window.matchMedia = () => ({ matches: true });
                 vellumEditor.load({ key: 'motion-3', body: 'Test C' });
-                return first?.effect.getTiming().duration === 135 && second !== first &&
+                return first?.effect.getTiming().duration <= 70 && second !== first &&
                     document.querySelector('.editor-host').getAnimations().length === 0;
             } finally { window.matchMedia = systemQuery; }
             """) as? Bool
-        try check(motion == true, "Rapid switches replace the 135 ms fade, and Reduce Motion skips it")
+        try check(motion == true, "Rapid switches use a short fade, and Reduce Motion skips it")
+        try await present(sample, inTitle: false)
+        let destination = try vault.create(template: .quick)
+        let switchTitle = "Saved before switching"
+        note?.title = switchTitle
+        title.stringValue = switchTitle
+        edit()
+        let initialReader = readSwitchNote
+        readSwitchNote = { url, vault in
+            Thread.sleep(forTimeInterval: 0.3)
+            return initialReader(url, vault)
+        }
+        let switchStart = ContinuousClock.now
+        // The smoke runner itself started inside run(); allow this real user action to acquire it.
+        busy = false
+        choose(destination)
+        try await Task.sleep(for: .milliseconds(50))
+        try check(pendingSwitch != nil && !busy && !window.committingSwitch, "A slow destination read leaves saving and editing available")
+        note?.title = switchTitle + " during read"
+        title.stringValue = switchTitle + " during read"
+        edit()
+        while (pendingSwitch != nil || busy) && ContinuousClock.now - switchStart < .seconds(2) { try await Task.sleep(for: .milliseconds(5)) }
+        readSwitchNote = initialReader
+        try check(note?.id == destination.id, "Picker switches to the destination note")
+        try check(vault.readNote(at: sample.url)?.title == switchTitle + " during read", "Picker saves edits made during a slow read before switching")
         try await present(sample, inTitle: false)
         window.orderOut(nil)
         try check(NSApp.activationPolicy() == .regular, "Vellum registers as a regular Dock app")
+        try check(!allowsGlobalShortcut && !hotkeyActive, "Isolated smoke runs keep global hotkeys disabled")
         _ = applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
         try check(window.isVisible, "Dock reopen restores the hidden Quick Note window")
     }

@@ -80,7 +80,7 @@ enum PaperStyle {
     }
 }
 
-@MainActor final class PaperSurface: NSView {
+@MainActor class PaperSurface: NSView {
     let fill: NSColor
     let line: CGRectEdge?
     let glassTop: NSColor?

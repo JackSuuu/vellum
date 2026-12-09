@@ -32,7 +32,7 @@ struct Template: Codable {
     }
 }
 
-struct Note {
+struct Note: Sendable {
     let id: String
     var title: String
     var body: String
@@ -53,9 +53,9 @@ enum VaultError: LocalizedError {
     var errorDescription: String? { "This note changed on disk. Your draft was not overwritten. Export a copy before reopening the note." }
 }
 
-struct Vault {
+struct Vault: Sendable {
     let root: URL
-    private let fm = FileManager.default
+    private var fm: FileManager { .default }
     private static let iso: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f
     }()
@@ -63,19 +63,23 @@ struct Vault {
     private static let keys: Set<String> = ["id", "title", "created", "updated", "ended", "location", "pinned", "template"]
 
     init(root: URL) throws {
-        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         self.root = root.resolvingSymlinksInPath().standardizedFileURL
     }
 
     func list() throws -> [Note] {
         try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles])
             .filter { $0.pathExtension.lowercased() == "md" }
-            .compactMap { url -> Note? in
-                guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
-                      values.isRegularFile == true, values.isSymbolicLink != true,
-                      let data = try? Data(contentsOf: url) else { return nil }
-                return Self.read(data, url: url)
-            }.sorted { $0.updated > $1.updated }
+            .compactMap { readNote(at: $0) }.sorted { $0.updated > $1.updated }
+    }
+
+    func readNote(at url: URL) -> Note? {
+        guard url.deletingLastPathComponent().standardizedFileURL.path == root.path,
+              url.pathExtension.lowercased() == "md",
+              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true,
+              let data = try? Data(contentsOf: url) else { return nil }
+        return Self.read(data, url: url)
     }
 
     func create(template: Template, now: Date = Date(), location: String = "") throws -> Note {

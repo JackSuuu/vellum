@@ -43,8 +43,8 @@ const api = {
       baseline = view.current?.flush() ?? ''
       lastPosted = next.body
       if (switching && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
-        document.querySelector('.editor-host')?.animate([{ opacity: .78 }, { opacity: 1 }], {
-          duration: 135, easing: 'cubic-bezier(.22,.68,.22,1)'
+        document.querySelector('.editor-host')?.animate([{ opacity: .94 }, { opacity: 1 }], {
+          duration: 65, easing: 'ease-out'
         })
       }
       return next.key
