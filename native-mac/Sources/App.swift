@@ -675,7 +675,11 @@ import AppKit
     func windowDidResignKey(_ notification: Notification) {
         if !busy, dirty { saveTask?.cancel(); do { try save() } catch { report(error) } }
     }
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool { show(); return false }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if window != nil { show() }
+        return false
+    }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !busy else { return .terminateCancel }
         busy = true
@@ -996,7 +1000,8 @@ import AppKit
         try check(motion == true, "Rapid switches replace the 135 ms fade, and Reduce Motion skips it")
         try await present(sample, inTitle: false)
         window.orderOut(nil)
-        show()
-        try check(window.isVisible, "Quick Note can be shown again after hiding")
+        try check(NSApp.activationPolicy() == .regular, "Vellum registers as a regular Dock app")
+        _ = applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
+        try check(window.isVisible, "Dock reopen restores the hidden Quick Note window")
     }
 }

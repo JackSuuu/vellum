@@ -4,9 +4,9 @@ A side-by-side Swift/AppKit build. It does not replace the Electron app. The flo
 
 ## Try it
 
-1. Open `dist/Vellum Native.app` (unzip `Vellum-Native-0.2.7-mac-arm64.zip` first if needed). This local build is ad-hoc signed, not notarized.
+1. Open `dist/Vellum Native.app` (unzip `Vellum-Native-0.2.8-mac-arm64.zip` first if needed). This local build is ad-hoc signed, not notarized.
 2. Choose an existing Vellum folder or a separate folder for testing. If a v1 preferences file is present, the first-run dialog suggests its vault. The native app does not move notes or modify the old app's preferences. Avoid editing the same note in both versions at once.
-3. `⌘.` shows/hides the panel, `⌘N` creates a note, and `⌘K` / `⌘P` opens the searchable library. Use `↑` / `↓` / `Return` to open a result; `Return` in the title goes to the body. `Esc` / `⌘W` puts the panel away. If Electron already owns `⌘.`, quit Electron, or set a different combination in the native panel's More menu.
+3. Click Vellum in the Dock to reopen the panel. The menu-bar V is still available. `⌘.` shows/hides the panel, `⌘N` creates a note, and `⌘K` / `⌘P` opens the searchable library. Use `↑` / `↓` / `Return` to open a result; `Return` in the title goes to the body. `Esc` / `⌘W` puts the panel away. If Electron already owns `⌘.`, quit Electron, or set a different combination in the native panel's More menu.
 
 The on-disk contract is unchanged: `.md` files, the existing frontmatter keys and timestamps, creation-time filenames, and one tab per nested list level when the editor writes Markdown. The editor receives only the body, not the title; each editor session is bound to one note. A conflict check refuses to overwrite a file that changed since opening. Use **Export Markdown** before **Reload Note from Disk** if you need to keep a conflicting draft.
 
