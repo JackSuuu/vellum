@@ -38,7 +38,9 @@ import AppKit
     private var libraryRefresh: (root: URL, task: Task<Void, Never>)?
     private var scanNotes: @Sendable (Vault) throws -> [Note] = { try $0.list() }
     private var readSwitchNote: @Sendable (URL, Vault) -> Note? = { $1.readNote(at: $0) }
-    private var pendingSwitch: UUID?
+    private var pendingSwitch: UUID? { didSet { renderStatus() } }
+    private var switchError: String? { didSet { renderStatus() } }
+    private var saveStatus = (value: "Starting…", error: false)
     private var note: Note?
     private var key = ""
     private var dirty = false
@@ -342,8 +344,15 @@ import AppKit
         noteInfo.stringValue = "\(words) \(words == 1 ? "word" : "words")"
     }
     private func setStatus(_ value: String, error: Bool = false) {
+        saveStatus = (value, error)
+        renderStatus()
+    }
+    private func renderStatus() {
+        let opening = (pendingSwitch != nil || window?.committingSwitch == true) && !saveStatus.error
+        let value = opening ? "Opening note…" : saveStatus.error ? saveStatus.value : (switchError ?? saveStatus.value)
+        let error = saveStatus.error || (!opening && switchError != nil)
         state.stringValue = value; state.textColor = error ? PaperStyle.error : PaperStyle.secondary; state.toolTip = value
-        saveDot.contentTintColor = error ? PaperStyle.error : value == "Saved" ? PaperStyle.success : PaperStyle.secondary
+        saveDot.contentTintColor = error ? PaperStyle.error : opening ? PaperStyle.accent : value == "Saved" ? PaperStyle.success : PaperStyle.secondary
         statusGlassWidth?.constant = min(290, max(110, ceil(state.intrinsicContentSize.width + noteInfo.intrinsicContentSize.width + 36)))
     }
     private func report(_ error: any Error) { setStatus(error.localizedDescription, error: true); if test { failTest(error.localizedDescription) } }
@@ -407,6 +416,8 @@ import AppKit
     private func present(_ selected: Note, inTitle: Bool) async throws {
         let nextKey = UUID().uuidString
         try await editor.select(key: nextKey, body: selected.body)
+        switchError = nil
+        pendingSwitch = nil
         dismissTimeEditor(restore: false)
         note = selected; key = nextKey; dirty = false; rename = false; nextFocusTitle = inTitle
         if !preferences.isolated { preferences.current = selected.id }
@@ -560,6 +571,7 @@ import AppKit
     }
     private func choose(_ entry: Note) {
         popover.performClose(nil)
+        switchError = nil
         pendingSwitch = nil
         if note?.id == entry.id { restoreFocus(); return }
         guard let vault, !busy else { return }
@@ -573,14 +585,21 @@ import AppKit
                 }
             }
             guard let self, self.pendingSwitch == request else { return }
-            self.pendingSwitch = nil
-            guard self.key == origin, self.vault?.root == vault.root else { return }
+            guard self.key == origin, self.vault?.root == vault.root, !self.busy else {
+                self.pendingSwitch = nil; return
+            }
             guard let fresh, fresh.id == entry.id else {
-                self.setStatus("Note moved or unavailable. Reopen search.", error: true); return
+                self.pendingSwitch = nil
+                self.switchError = "Note moved or unavailable. Reopen search."; return
             }
             self.run {
                 self.window.committingSwitch = true
-                defer { self.window.committingSwitch = false; self.restoreFocus() }
+                self.pendingSwitch = nil
+                defer {
+                    self.window.committingSwitch = false
+                    self.renderStatus()
+                    self.restoreFocus()
+                }
                 _ = self.window.makeFirstResponder(nil)
                 try await self.flush()
                 try await self.present(fresh, inTitle: false)
@@ -1106,11 +1125,13 @@ import AppKit
                 const second = document.querySelector('.editor-host').getAnimations()[0];
                 window.matchMedia = () => ({ matches: true });
                 vellumEditor.load({ key: 'motion-3', body: 'Test C' });
-                return first?.effect.getTiming().duration <= 70 && second !== first &&
+                const frames = first?.effect.getKeyframes();
+                return first?.effect.getTiming().duration === 140 && frames?.[0]?.opacity === '0.72' &&
+                    frames?.[1]?.opacity === '1' && frames.every(frame => !('transform' in frame)) && second !== first &&
                     document.querySelector('.editor-host').getAnimations().length === 0;
             } finally { window.matchMedia = systemQuery; }
             """) as? Bool
-        try check(motion == true, "Rapid switches use a short fade, and Reduce Motion skips it")
+        try check(motion == true, "Notes fade in without moving, rapid switches replace the fade, and Reduce Motion skips it")
         try await present(sample, inTitle: false)
         let destination = try vault.create(template: .quick)
         let switchTitle = "Saved before switching"
@@ -1118,22 +1139,29 @@ import AppKit
         title.stringValue = switchTitle
         edit()
         let initialReader = readSwitchNote
+        busy = false // Allow the real picker action to run inside the smoke test.
+        readSwitchNote = { _, _ in nil }
+        choose(destination)
+        let failedReadDeadline = ContinuousClock.now + .seconds(2)
+        while pendingSwitch != nil && ContinuousClock.now < failedReadDeadline { try await Task.sleep(for: .milliseconds(5)) }
+        try check(state.stringValue == "Note moved or unavailable. Reopen search.", "An unavailable note reports a read error")
         readSwitchNote = { url, vault in
             Thread.sleep(forTimeInterval: 0.3)
             return initialReader(url, vault)
         }
         let switchStart = ContinuousClock.now
-        // The smoke runner itself started inside run(); allow this real user action to acquire it.
-        busy = false
         choose(destination)
+        try check(state.stringValue == "Opening note…", "Retry immediately replaces stale read-error feedback")
         try await Task.sleep(for: .milliseconds(50))
         try check(pendingSwitch != nil && !busy && !window.committingSwitch, "A slow destination read leaves saving and editing available")
+        try check(state.stringValue == "Opening note…" && note?.id == sample.id, "Slow reads keep the current note visible with opening feedback")
         note?.title = switchTitle + " during read"
         title.stringValue = switchTitle + " during read"
         edit()
         while (pendingSwitch != nil || busy) && ContinuousClock.now - switchStart < .seconds(2) { try await Task.sleep(for: .milliseconds(5)) }
         readSwitchNote = initialReader
         try check(note?.id == destination.id, "Picker switches to the destination note")
+        try check(state.stringValue == "Saved", "Switch completion restores the normal save status")
         try check(vault.readNote(at: sample.url)?.title == switchTitle + " during read", "Picker saves edits made during a slow read before switching")
         try await present(sample, inTitle: false)
         window.orderOut(nil)

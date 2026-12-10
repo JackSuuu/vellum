@@ -43,9 +43,11 @@ const api = {
       baseline = view.current?.flush() ?? ''
       lastPosted = next.body
       if (switching && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
-        document.querySelector('.editor-host')?.animate([{ opacity: .94 }, { opacity: 1 }], {
-          duration: 65, easing: 'ease-out'
-        })
+        // Animation is presentation only: the new editor is already mounted and editable.
+        document.querySelector('.editor-host')?.animate([
+          { opacity: .72 },
+          { opacity: 1 }
+        ], { duration: 140, easing: 'cubic-bezier(.2,.65,.35,1)' })
       }
       return next.key
     } finally { mounting = false }
