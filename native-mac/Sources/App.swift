@@ -25,7 +25,7 @@ import AppKit
     }
 }
 
-@MainActor final class VellumApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldDelegate, NSTextViewDelegate {
+@MainActor final class VellumApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate, NSTextFieldDelegate, NSTextViewDelegate {
     private let test: Bool
     private let overrideVault: URL?
     private let screenshot: String?
@@ -36,17 +36,28 @@ import AppKit
     private var vault: Vault?
     private var libraryCache: (root: URL, notes: [Note])?
     private var libraryRefresh: (root: URL, task: Task<Void, Never>)?
-    private var scanNotes: @Sendable (Vault) throws -> [Note] = { try $0.list() }
-    private var readSwitchNote: @Sendable (URL, Vault) -> Note? = { $1.readNote(at: $0) }
+    private var cloudIndexing: Task<Void, Never>?
+    private enum LibraryChange { case upsert(Note), remove }
+    private var changesDuringScan: [String: LibraryChange] = [:]
+    private var scanNotes: @Sendable (Vault, [Note]) throws -> Vault.Index = { try $0.index(reusing: $1) }
+    private var readSwitchNote: @Sendable (Note, Vault) -> Note? = { $1.readNote(at: $0.url, reusing: $0) }
+    private var writeNote: @Sendable (Vault, Note, Bool) throws -> Note = { vault, draft, rename in
+        var copy = draft
+        try vault.save(&copy, rename: rename)
+        return copy
+    }
     private var pendingSwitch: UUID? { didSet { renderStatus() } }
     private var switchError: String? { didSet { renderStatus() } }
     private var saveStatus = (value: "Starting…", error: false)
     private var note: Note?
     private var key = ""
     private var dirty = false
+    private var draftRevision = 0
+    private var saving: Task<Void, Error>?
     private var rename = false
     private var busy = false
     private var saveTask: Task<Void, Never>?
+    private var autosaveDeferred = false
     private var feedbackTask: Task<Void, Never>?
     private var statusItem: NSStatusItem?
     private var priorApp: NSRunningApplication?
@@ -276,6 +287,7 @@ import AppKit
             statusSurface.trailingAnchor.constraint(equalTo: footer.trailingAnchor, constant: -12), statusSurface.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
             statusSurface.leadingAnchor.constraint(greaterThanOrEqualTo: footer.leadingAnchor, constant: 14)
         ])
+        popover.delegate = self
         popover.contentViewController = library; popover.behavior = .transient; popover.contentSize = NSSize(width: 390, height: 365)
         library.open = { [weak self] note in self?.choose(note) }
         library.remove = { [weak self] note in self?.trash(note) }
@@ -338,10 +350,27 @@ import AppKit
         endButton.toolTip = endButton.completed ? "Edit end time" : "Set end time"
         endButton.setAccessibilityLabel(endButton.toolTip)
     }
+    private var countTask: Task<Void, Never>?
+    nonisolated private static func wordLabel(_ body: String) -> String {
+        var words = 0, counted = false
+        for c in body {
+            if c.isWhitespace { counted = false }
+            else if !counted && (c.isLetter || c.isNumber) { counted = true; words += 1 }
+        }
+        return "\(words) \(words == 1 ? "word" : "words")"
+    }
     private func updateWordCount() {
+        countTask?.cancel(); countTask = nil
         let body = note?.body ?? ""
-        let words = body.split(whereSeparator: \.isWhitespace).filter { $0.contains(where: { $0.isLetter || $0.isNumber }) }.count
-        noteInfo.stringValue = "\(words) \(words == 1 ? "word" : "words")"
+        guard body.utf8.count > 4096 else { noteInfo.stringValue = Self.wordLabel(body); return }
+        noteInfo.stringValue = "…"
+        countTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(75))
+            guard !Task.isCancelled else { return }
+            let label = await Task.detached(priority: .utility) { Self.wordLabel(body) }.value
+            guard !Task.isCancelled, let self else { return }
+            self.noteInfo.stringValue = label; self.renderStatus()
+        }
     }
     private func setStatus(_ value: String, error: Bool = false) {
         saveStatus = (value, error)
@@ -363,11 +392,12 @@ import AppKit
             if let current = self.note {
                 let wasDirty = self.dirty, wasRename = self.rename
                 try await self.present(current, inTitle: self.nextFocusTitle)
-                if wasDirty { self.rename = wasRename; self.dirty = true; try self.save() }
+                if wasDirty { self.rename = wasRename; self.dirty = true; try await self.save() }
             }
             else if let override = self.overrideVault { try await self.openVault(override, remember: false) }
             else if self.test { self.failTest("--self-test requires an empty isolated --vault") }
-            else if let path = self.preferences.vaultPath, FileManager.default.fileExists(atPath: path) {
+            else if let path = self.preferences.vaultPath,
+                    await Task.detached(operation: { FileManager.default.fileExists(atPath: path) }).value {
                 try await self.openVault(URL(fileURLWithPath: path, isDirectory: true), remember: false)
             } else { try await self.pickFirstVault() }
             if self.test {
@@ -380,22 +410,65 @@ import AppKit
         guard !busy else { NSSound.beep(); return }
         busy = true
         Task {
-            defer { busy = false }
+            defer {
+                busy = false
+                if autosaveDeferred {
+                    autosaveDeferred = false
+                    if dirty { scheduleAutosave() }
+                }
+            }
             do { try await action() } catch { report(error) }
         }
     }
     private func openVault(_ root: URL, remember: Bool = true) async throws {
-        try await flush()
-        let next = try Vault(root: root)
-        let notes = try next.list()
+        let wasGated = window.committingSwitch
+        window.committingSwitch = true
+        defer {
+            window.committingSwitch = wasGated
+            renderStatus()
+            if !wasGated && window.isKeyWindow { restoreFocus() }
+        }
+        _ = window.makeFirstResponder(nil)
+        if note != nil { try await flush() }
+        let scan = scanNotes, filename = preferences.currentFile
         let currentID = preferences.isolated ? nil : preferences.current
-        let selected = try (notes.first { $0.id == currentID } ?? notes.first) ?? next.create(template: preferences.template, location: preferences.location)
+        let resumeID = !remember && note == nil ? currentID : nil
+        let template = preferences.template, location = preferences.location
+        let (next, index, resumed) = try await Task.detached(priority: .userInitiated) {
+            let next = try Vault(root: root)
+            if let direct = next.resume(filename: filename, id: resumeID) {
+                return (next, Vault.Index(notes: [direct], cloudNotes: []), true)
+            }
+            return (next, try scan(next, []), false)
+        }.value
+        let notes = index.notes
+        if notes.isEmpty && index.awaitingDownload > 0 {
+            // An offline vault is not an empty vault. Don't create a replacement note.
+            if self.note == nil {
+                cloudIndexing?.cancel(); cloudIndexing = nil
+                libraryRefresh?.task.cancel(); libraryRefresh = nil
+                changesDuringScan.removeAll()
+                vault = next
+                libraryCache = (next.root, index.cloudNotes)
+                indexCloudNotes(index.cloudNotes, in: next)
+                if remember && !preferences.isolated { preferences.vaultPath = next.root.path }
+            }
+            setStatus(self.note == nil ? "Notes are in iCloud. Press ⌘K to open one." : "Download this vault in Finder before switching.")
+            return
+        }
+        let selected: Note
+        if let match = notes.first(where: { $0.id == currentID }) ?? notes.first { selected = match }
+        else { selected = try await Task.detached { try next.create(template: template, location: location) }.value }
         popover.performClose(nil)
         let oldVault = vault; vault = next
         do { try await present(selected, inTitle: true) }
         catch { vault = oldVault; throw error }
+        cloudIndexing?.cancel(); cloudIndexing = nil
         libraryRefresh?.task.cancel(); libraryRefresh = nil
-        libraryCache = (next.root, notes.isEmpty ? [selected] : notes)
+        changesDuringScan.removeAll()
+        libraryCache = (next.root, (notes.isEmpty ? [selected] : notes) + index.cloudNotes)
+        if resumed { refreshLibrary(in: next) }
+        else { indexCloudNotes(index.cloudNotes, in: next) }
         if remember && !preferences.isolated { preferences.vaultPath = next.root.path }
     }
     private func pickFirstVault() async throws {
@@ -420,9 +493,9 @@ import AppKit
         pendingSwitch = nil
         dismissTimeEditor(restore: false)
         note = selected; key = nextKey; dirty = false; rename = false; nextFocusTitle = inTitle
-        if !preferences.isolated { preferences.current = selected.id }
+        if !preferences.isolated { preferences.current = selected.id; preferences.currentFile = selected.url.lastPathComponent }
         updateHeader(); setStatus("Saved")
-        if window.isKeyWindow { restoreFocus() }
+        if window.isKeyWindow && !window.committingSwitch { restoreFocus() }
     }
     private func restoreFocus() {
         guard note != nil else { return }
@@ -435,7 +508,7 @@ import AppKit
         note?.body = snapshot.body; updateWordCount(); edit()
     }
     private func edit() {
-        dirty = true; saveTask?.cancel()
+        draftRevision &+= 1; dirty = true
         if feedbackTask == nil && state.textColor != PaperStyle.error {
             feedbackTask = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 550_000_000)
@@ -444,23 +517,50 @@ import AppKit
                 if self.dirty { self.setStatus("Editing…") }
             }
         }
+        scheduleAutosave()
+    }
+    private func cancelAutosave() {
+        saveTask?.cancel()
+        autosaveDeferred = false
+    }
+    private func scheduleAutosave() {
+        cancelAutosave()
         saveTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 350_000_000)
-            guard !Task.isCancelled, let self, !self.busy else { return }
-            do { try self.save() } catch { self.report(error) }
+            guard !Task.isCancelled, let self else { return }
+            // Only a blocked debounce, never a failed write, requests another attempt.
+            guard !self.busy else { self.autosaveDeferred = true; return }
+            do { try await self.save() } catch { self.report(error) }
         }
     }
-    private func save() throws {
-        guard dirty, let vault, var draft = note else { return }
+    private func save() async throws {
+        while let saving { try await saving.value }
+        guard dirty, let vault, let draft = note else { return }
         feedbackTask?.cancel(); feedbackTask = nil
-        try vault.save(&draft, rename: rename)
-        note = draft; dirty = false; rename = false; setStatus("Saved")
+        let revision = draftRevision, renameRequested = rename, session = key, write = writeNote
+        let task = Task {
+            defer { saving = nil }
+            let written = try await Task.detached(priority: .userInitiated) {
+                try write(vault, draft, renameRequested)
+            }.value
+            guard key == session else { return }
+            if draftRevision == revision {
+                note = written; dirty = false; rename = false; setStatus("Saved")
+            } else {
+                note?.recordWrite(written)
+                if note?.created == written.created { rename = false }
+            }
+            if !preferences.isolated { preferences.currentFile = written.url.lastPathComponent }
+            updateLibrary(written.id, .upsert(written), in: vault)
+        }
+        saving = task
+        try await task.value
     }
     private func flush() async throws {
-        saveTask?.cancel()
+        cancelAutosave()
         if let snapshot = try await editor.snapshot() { received(snapshot) }
-        saveTask?.cancel()
-        try save()
+        cancelAutosave()
+        while dirty, vault != nil, note != nil { try await save() }
     }
     func controlTextDidChange(_ obj: Notification) {
         guard (obj.object as? NSTextField) === location, note != nil else { return }
@@ -527,68 +627,152 @@ import AppKit
         guard editor.ready else { return }
         run {
             self.show(focus: false); self.popover.performClose(nil)
+            self.window.committingSwitch = true
+            defer { self.window.committingSwitch = false; self.renderStatus(); if self.window.isKeyWindow { self.restoreFocus() } }
             _ = self.window.makeFirstResponder(nil)
             try await self.flush()
             guard let vault = self.vault else { try await self.pickFirstVault(); return }
-            let fresh = try vault.create(template: self.preferences.template, location: self.preferences.location)
+            let template = self.preferences.template, location = self.preferences.location
+            let fresh = try await Task.detached(priority: .userInitiated) {
+                try vault.create(template: template, location: location)
+            }.value
+            self.updateLibrary(fresh.id, .upsert(fresh), in: vault)
             try await self.present(fresh, inTitle: true)
         }
     }
+    func popoverWillClose(_ notification: Notification) { library.dismissSearch() }
     @objc private func findNotes() {
         if popover.isShown { popover.performClose(nil); restoreFocus(); return }
         guard let vault else { run { try await self.pickFirstVault() }; return }
+        library.search.stringValue = ""
         library.currentID = note?.id
         library.notes = libraryCache?.root == vault.root ? libraryCache?.notes ?? [] : []
         library.notice = "Refreshing notes…"
-        popover.animates = !test && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         popover.show(relativeTo: notesButton.bounds, of: notesButton, preferredEdge: .minY)
         library.focusSearch()
         refreshLibrary(in: vault)
     }
+    private func updateLibrary(_ id: String, _ change: LibraryChange, in vault: Vault) {
+        if libraryRefresh?.root == vault.root { changesDuringScan[id] = change }
+        var rows = libraryCache?.root == vault.root ? libraryCache?.notes ?? [] : []
+        rows.removeAll { $0.id == id }
+        if case .upsert(let note) = change {
+            rows.removeAll { $0.url == note.url }
+            rows.append(note)
+        }
+        libraryCache = (vault.root, rows)
+        if popover.isShown { library.notes = rows }
+    }
     private func refreshLibrary(in vault: Vault) {
         if libraryRefresh?.root == vault.root { return }
         libraryRefresh?.task.cancel()
+        changesDuringScan.removeAll()
         // Reading an iCloud placeholder can block in read(2); never do this on AppKit's thread.
-        let scan = scanNotes
+        let scan = scanNotes, cached = libraryCache?.root == vault.root ? libraryCache?.notes ?? [] : []
         let task = Task { [weak self] in
             let result = await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
-                    continuation.resume(returning: Result { try scan(vault) })
+                    continuation.resume(returning: Result { try scan(vault, cached) })
                 }
             }
             guard let self, !Task.isCancelled, self.vault?.root == vault.root else { return }
             self.libraryRefresh = nil
+            let changes = self.changesDuringScan
+            self.changesDuringScan.removeAll()
             switch result {
-            case .success(let notes):
-                self.libraryCache = (vault.root, notes)
-                self.library.notes = notes
-                self.library.notice = nil
+            case .success(let index):
+                let upserts = changes.values.compactMap { if case .upsert(let note) = $0 { return note }; return nil }
+                let writtenPaths = Set(upserts.map { $0.url.path })
+                var rows = index.notes + index.cloudNotes
+                if !changes.isEmpty { rows.removeAll { changes[$0.id] != nil || writtenPaths.contains($0.url.path) } }
+                rows.append(contentsOf: upserts)
+                self.libraryCache = (vault.root, rows)
+                if self.popover.isShown { self.library.notes = rows }
+                self.library.notice = index.awaitingDownload == 0 ? nil : "Indexing iCloud notes in the background…"
+                self.indexCloudNotes(rows.filter(\.needsDownload), in: vault)
             case .failure:
                 self.library.notice = "Couldn’t refresh notes. Reopen to retry."
             }
         }
         libraryRefresh = (vault.root, task)
     }
+    private func indexCloudNotes(_ entries: [Note], in vault: Vault) {
+        guard cloudIndexing == nil, !entries.isEmpty else { return }
+        let reader = readSwitchNote
+        // Warm a bounded working set even with the picker closed. Explicit opens
+        // use their own user-initiated queue and never wait for a utility slot.
+        cloudIndexing = Task { [weak self] in
+            var next = 0
+            await withTaskGroup(of: (Note, Note?).self) { group in
+                @MainActor func submit() {
+                    guard !Task.isCancelled, next < entries.count,
+                          next < 40 || self?.popover.isShown == true else { return }
+                    let entry = entries[next]; next += 1
+                    group.addTask(priority: .utility) {
+                        (entry, await Self.readPickedNote(entry, in: vault, using: reader, qos: .utility))
+                    }
+                }
+                for _ in 0..<4 { submit() }
+                var paint: Task<Void, Never>?
+                defer { paint?.cancel() }
+                while let (entry, fresh) = await group.next() {
+                    guard !Task.isCancelled, let self, self.vault?.root == vault.root else { group.cancelAll(); break }
+                    submit()
+                    guard let fresh, entry.hasOnlyFilename || fresh.id == entry.id,
+                          let row = self.libraryCache?.notes.firstIndex(where: { $0.needsDownload && $0.url == entry.url }) else { continue }
+                    if self.libraryRefresh?.root == vault.root { self.changesDuringScan[fresh.id] = .upsert(fresh) }
+                    self.libraryCache?.notes[row] = fresh
+                    if self.popover.isShown && paint == nil {
+                        paint = Task { [weak self] in
+                            try? await Task.sleep(for: .milliseconds(150))
+                            guard !Task.isCancelled, self?.vault?.root == vault.root else { return }
+                            self?.publishDownloads()
+                            paint = nil
+                        }
+                    }
+                }
+            }
+            guard !Task.isCancelled, let self, self.vault?.root == vault.root else { return }
+            self.cloudIndexing = nil
+            self.publishDownloads()
+        }
+    }
+    private func publishDownloads() {
+        guard let rows = libraryCache?.notes else { return }
+        let left = rows.lazy.filter(\.needsDownload).count
+        if popover.isShown { library.notes = rows }
+        if libraryRefresh == nil {
+            library.notice = left == 0 ? nil : cloudIndexing == nil ? "\(left) in iCloud · Open to retry" : "iCloud · \(rows.count - left) of \(rows.count) available"
+        }
+        if note == nil && left < rows.count && !saveStatus.error { setStatus("Press ⌘K to choose a note") }
+    }
+    nonisolated private static func readPickedNote(_ entry: Note, in vault: Vault,
+                                                    using reader: @Sendable @escaping (Note, Vault) -> Note?, qos: DispatchQoS.QoSClass) async -> Note? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: qos).async { continuation.resume(returning: reader(entry, vault)) }
+        }
+    }
     private func choose(_ entry: Note) {
+        // Don't leave the closing picker over the newly visible editor.
+        popover.animates = false
         popover.performClose(nil)
         switchError = nil
         pendingSwitch = nil
         if note?.id == entry.id { restoreFocus(); return }
         guard let vault, !busy else { return }
         let request = UUID(), origin = key, reader = readSwitchNote
+        let selectedAt = ContinuousClock.now
         pendingSwitch = request
         // Don't hold the save/quit lock during a potentially stalled iCloud read.
         Task { [weak self] in
-            let fresh: Note? = await withCheckedContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    continuation.resume(returning: reader(entry.url, vault))
-                }
-            }
+            let fresh = await Self.readPickedNote(entry, in: vault, using: reader, qos: .userInitiated)
             guard let self, self.pendingSwitch == request else { return }
+            let readEnded = ContinuousClock.now
             guard self.key == origin, self.vault?.root == vault.root, !self.busy else {
                 self.pendingSwitch = nil; return
             }
-            guard let fresh, fresh.id == entry.id else {
+            guard let fresh, entry.hasOnlyFilename || fresh.id == entry.id else {
                 self.pendingSwitch = nil
                 self.switchError = "Note moved or unavailable. Reopen search."; return
             }
@@ -598,15 +782,28 @@ import AppKit
                 defer {
                     self.window.committingSwitch = false
                     self.renderStatus()
-                    self.restoreFocus()
+                    if self.window.isKeyWindow { self.restoreFocus() }
                 }
                 _ = self.window.makeFirstResponder(nil)
                 try await self.flush()
+                let savedAt = ContinuousClock.now
                 try await self.present(fresh, inTitle: false)
+                if entry.needsDownload || !entry.sameRevision(as: fresh) {
+                    self.updateLibrary(fresh.id, .upsert(fresh), in: vault)
+                }
+                if self.test, fresh.title.hasPrefix("Switch benchmark") {
+                    let mountedAt = ContinuousClock.now
+                    _ = try await self.editor.ask("return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))")
+                    print("BENCH switch: read=\(readEnded - selectedAt) save=\(savedAt - readEnded) mount=\(mountedAt - savedAt) frame=\(ContinuousClock.now - selectedAt)")
+                }
             }
         }
     }
     private func trash(_ entry: Note) {
+        guard !entry.needsDownload else {
+            library.notice = "Open this iCloud note before moving it to Trash"
+            return
+        }
         popover.performClose(nil)
         let alert = NSAlert(); alert.messageText = "Move ‘\(entry.displayTitle)’ to Trash?"
         alert.addButton(withTitle: "Cancel"); alert.addButton(withTitle: "Move to Trash")
@@ -615,8 +812,10 @@ import AppKit
             try await self.flush()
             guard let vault = self.vault else { return }
             try vault.trash(self.note?.id == entry.id ? (self.note ?? entry) : entry)
+            self.updateLibrary(entry.id, .remove, in: vault)
             if self.note?.id == entry.id {
                 let replacement = try vault.list().first ?? vault.create(template: self.preferences.template, location: self.preferences.location)
+                self.updateLibrary(replacement.id, .upsert(replacement), in: vault)
                 try await self.present(replacement, inTitle: true)
             }
         }
@@ -667,9 +866,15 @@ import AppKit
         }
     }
     @objc private func revealFile() { if let url = note?.url { NSWorkspace.shared.activateFileViewerSelecting([url]) } }
+    @objc private func revealVault() { if let root = vault?.root { NSWorkspace.shared.open(root) } }
     @objc private func reloadNote() {
         run {
-            guard let current = self.note, let fresh = try self.vault?.list().first(where: { $0.id == current.id }) else { return }
+            if let saving = self.saving { _ = try? await saving.value }
+            guard let current = self.note, let vault = self.vault else { return }
+            guard let fresh = try await Task.detached(priority: .userInitiated, operation: {
+                if let found = vault.readNote(at: current.url), found.id == current.id { return found }
+                return try vault.index().notes.first { $0.id == current.id }
+            }).value else { return }
             if let snapshot = try? await self.editor.snapshot() { self.received(snapshot) }
             if self.dirty {
                 let alert = NSAlert(); alert.messageText = "Discard unsaved changes?"
@@ -677,7 +882,7 @@ import AppKit
                 alert.addButton(withTitle: "Cancel"); alert.addButton(withTitle: "Reload from Disk")
                 guard alert.runModal() == .alertSecondButtonReturn else { return }
             }
-            self.saveTask?.cancel()
+            self.cancelAutosave()
             try await self.present(fresh, inTitle: self.nextFocusTitle)
         }
     }
@@ -699,6 +904,7 @@ import AppKit
     @objc private func settings() { show(); showOptions() }
     @objc private func showOptions() {
         let menu = NSMenu(); menu.addItem(command("Reveal Note in Finder", #selector(revealFile)))
+        menu.addItem(command("Open Vault in Finder", #selector(revealVault)))
         menu.addItem(command("Export Markdown…", #selector(exportFile)))
         menu.addItem(command("Reload Note from Disk…", #selector(reloadNote)))
         menu.addItem(command("Edit Start Time…", #selector(editStart)))
@@ -760,9 +966,7 @@ import AppKit
         NSApp.mainMenu = root
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool { hide(); return false }
-    func windowDidResignKey(_ notification: Notification) {
-        if !busy, dirty { saveTask?.cancel(); do { try save() } catch { report(error) } }
-    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         if window != nil { show() }
@@ -787,6 +991,15 @@ import AppKit
             print("PASS: \(message)")
         }
         guard let vault, let original = note else { failTest("isolated launch did not create a note") }
+        note?.body = String(repeating: "text 中文 ", count: 100_000)
+        let countStart = ContinuousClock.now
+        updateWordCount()
+        let blocked = ContinuousClock.now - countStart
+        print("BENCH large word count UI: \(blocked)")
+        try check(blocked < .milliseconds(16), "Long documents do not block the main thread for word counts")
+        note = original; updateWordCount()
+        try await Task.sleep(for: .milliseconds(100))
+        try check(noteInfo.stringValue == "0 words", "Late counts cannot leak across switches")
         title.stringValue = "中文 title — only in frontmatter"
         textDidChange(Notification(name: NSText.didChangeNotification, object: title.text))
         try check(title.text.focusRingType == .none && !title.text.drawsBackground && title.text.isEditable,
@@ -860,19 +1073,27 @@ import AppKit
         library.open = open
 
         let realScan = scanNotes
-        scanNotes = { vault in
-            Thread.sleep(forTimeInterval: 0.4)
-            return try realScan(vault)
+        // Keep the read pending until the real AppKit close/reopen cycle finishes.
+        let resumeScan = DispatchSemaphore(value: 0)
+        scanNotes = { vault, cached in
+            guard resumeScan.wait(timeout: .now() + 5) == .success else { throw CocoaError(.fileReadUnknown) }
+            return try realScan(vault, cached)
         }
         findNotes()
+        try check(popover.animates == !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+                  "Command-K uses native motion unless Reduce Motion is enabled")
+        try check(library.view.window?.firstResponder === library.search.currentEditor() && library.search.currentEditor() != nil,
+                  "Search accepts text before the opening animation completes")
         try check(popover.isShown, "Command-K opens the picker immediately without awaiting a save or vault scan")
         try await Task.sleep(nanoseconds: 70_000_000)
         try check(library.notice == "Refreshing notes…", "Picker is interactive while its background scan is pending")
         findNotes()
-        try check(!popover.isShown, "Command-K closes the picker while a slow disk read is pending")
+        for _ in 0..<160 where popover.isShown { try await Task.sleep(for: .milliseconds(5)) }
+        try check(!popover.isShown && libraryRefresh != nil, "Command-K closes the picker while a slow disk read is pending")
         findNotes()
-        library.search.stringValue = "no such note xyz"
-        library.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: library.search))
+        guard let field = library.search.currentEditor() as? NSTextView else { failTest("Picker did not restore focus") }
+        field.insertText("no such note xyz", replacementRange: field.selectedRange())
+        resumeScan.signal()
         await libraryRefresh?.task.value
         try check(library.search.stringValue == "no such note xyz" && library.numberOfRows(in: library.table) == 0,
                   "Background refresh respects the current search query")
@@ -1132,14 +1353,56 @@ import AppKit
             } finally { window.matchMedia = systemQuery; }
             """) as? Bool
         try check(motion == true, "Notes fade in without moving, rapid switches replace the fade, and Reduce Motion skips it")
+        let reuse = try await editor.ask("""
+            const muya = window.__muya;
+            vellumEditor.load({ key: 'reuse-a', body: '- [ ] Outgoing task' });
+            document.querySelector('.mu-task-list-checkbox').click();
+            const outgoing = vellumEditor.snapshot();
+            vellumEditor.load({ key: 'reuse-b', body: 'Incoming text' });
+            window.__muya.undo();
+            const incoming = vellumEditor.snapshot();
+            return muya === window.__muya && outgoing.body.includes('[x]') && incoming.key === 'reuse-b' && incoming.body === 'Incoming text';
+            """) as? Bool
+        try check(reuse == true, "The reused editor flushes the old note and has no cross-note undo history")
+        try await present(sample, inTitle: false)
+        let cacheSafe = try await editor.ask("""
+            const api = vellumEditor, muya = window.__muya;
+            const original = muya.setContent;
+            let cached = false;
+            const body = '- [ ] Keep unchecked\\n'.repeat(80);
+            try {
+                api.load({ key: 'cache-1', body });
+                document.querySelector('.mu-task-list-checkbox').click();
+                const changed = api.snapshot().body.includes('[x]');
+                api.load({ key: 'cache-2', body: 'Another note' });
+                muya.setContent = function(input, ...rest) {
+                    cached = Array.isArray(input); return original.call(this, input, ...rest);
+                };
+                api.load({ key: 'cache-3', body });
+                return changed && cached && api.snapshot().body === body && !document.querySelector('.mu-task-list-checkbox:checked');
+            } finally { muya.setContent = original; }
+            """) as? Bool
+        try check(cacheSafe == true, "Repeated Markdown reuses parsed blocks without sharing edited state")
         try await present(sample, inTitle: false)
         let destination = try vault.create(template: .quick)
+        busy = false // Exercise an early return like cancelling a slow reload.
+        let reloadTitle = "Edited during reload"
+        run {
+            self.note?.title = reloadTitle
+            self.title.stringValue = reloadTitle
+            self.edit()
+            await self.saveTask?.value // Let the debounce expire while still busy.
+            return
+        }
+        let reloadDeadline = ContinuousClock.now + .seconds(2)
+        while (busy || dirty) && ContinuousClock.now < reloadDeadline { try await Task.sleep(for: .milliseconds(5)) }
+        try check(!busy && !dirty && vault.readNote(at: sample.url)?.title == reloadTitle,
+                  "Cancelling a slow reload preserves autosave without another edit")
         let switchTitle = "Saved before switching"
         note?.title = switchTitle
         title.stringValue = switchTitle
         edit()
         let initialReader = readSwitchNote
-        busy = false // Allow the real picker action to run inside the smoke test.
         readSwitchNote = { _, _ in nil }
         choose(destination)
         let failedReadDeadline = ContinuousClock.now + .seconds(2)
@@ -1163,6 +1426,89 @@ import AppKit
         try check(note?.id == destination.id, "Picker switches to the destination note")
         try check(state.stringValue == "Saved", "Switch completion restores the normal save status")
         try check(vault.readNote(at: sample.url)?.title == switchTitle + " during read", "Picker saves edits made during a slow read before switching")
+        let benchBody = (0..<100).map { "### Item \($0)\n\n- [ ] Review the plans for item \($0).\n\n" }.joined()
+        var benchA = try vault.create(template: .quick), benchB = try vault.create(template: .quick)
+        benchA.title = "Switch benchmark A"; benchA.body = benchBody
+        benchB.title = "Switch benchmark B"; benchB.body = benchBody + "Last paragraph B."
+        try vault.save(&benchA); try vault.save(&benchB)
+        try await present(benchA, inTitle: false)
+        for index in 0..<12 {
+            let target = index.isMultiple(of: 2) ? benchB : benchA
+            choose(libraryCache?.notes.first { $0.id == target.id } ?? target)
+            let deadline = ContinuousClock.now + .seconds(4)
+            while (pendingSwitch != nil || busy) && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
+            try check(note?.id == target.id && !busy, "Benchmark switched to the selected note")
+        }
+        let beforeCreate = note?.id
+        scanNotes = { vault, cached in
+            let old = try realScan(vault, cached)
+            Thread.sleep(forTimeInterval: 0.5)
+            return old
+        }
+        refreshLibrary(in: vault)
+        try await Task.sleep(for: .milliseconds(80))
+        newNote()
+        while busy { try await Task.sleep(for: .milliseconds(2)) }
+        try check(note?.id != beforeCreate, "New Note opens its newly created document")
+        findNotes()
+        try check(library.notes.contains(where: { $0.id == note?.id }), "New Note appears in Command-K before a scan finishes")
+        await libraryRefresh?.task.value
+        try check(library.notes.contains(where: { $0.id == note?.id }), "An older scan cannot remove a newly created note")
+        popover.performClose(nil)
+        // NSPopover remains shown until the native closing transition finishes.
+        for _ in 0..<100 where popover.isShown { try await Task.sleep(for: .milliseconds(5)) }
+        try check(!popover.isShown, "Animated picker closes before the next independent scenario")
+        let realWrite = writeNote
+        writeNote = { vault, draft, rename in
+            Thread.sleep(forTimeInterval: 0.2)
+            return try realWrite(vault, draft, rename)
+        }
+        note?.title = "First revision"; title.stringValue = "First revision"; edit()
+        let firstWrite = Task { try await save() }
+        try await Task.sleep(for: .milliseconds(50))
+        try check(saving != nil, "Background save keeps AppKit available during a slow write")
+        note?.title = "Newer revision"; title.stringValue = "Newer revision"; edit()
+        try await firstWrite.value
+        try check(dirty && note?.title == "Newer revision", "A completed write does not overwrite a newer draft")
+        try await flush()
+        try check(note.flatMap { vault.readNote(at: $0.url) }?.title == "Newer revision", "Second save uses the latest disk revision and preserves edits")
+        writeNote = realWrite
+        var cloud = try vault.create(template: .quick)
+        cloud.title = "Cloud-only search fixture"; cloud.body = "Cloud text"
+        try vault.save(&cloud)
+        var simulated = Set([cloud.url.path])
+        for i in 0..<7 {
+            var extra = try vault.create(template: .quick)
+            extra.title = "Remote entry \(i)"
+            try vault.save(&extra)
+            simulated.insert(extra.url.path)
+        }
+        let paths = simulated
+        let cloudPath = cloud.url.path
+        scanNotes = { vault, cached in try vault.index(reusing: cached) { paths.contains($0.path) } }
+        readSwitchNote = { entry, vault in
+            if entry.needsDownload { Thread.sleep(forTimeInterval: 0.3) }
+            return initialReader(entry, vault)
+        }
+        findNotes()
+        await libraryRefresh?.task.value
+        guard let placeholder = library.notes.first(where: { $0.url.path == cloudPath }) else { failTest("Cloud-only entry missing in Command-K") }
+        try check(placeholder.needsDownload && cloudIndexing != nil && !busy, "Command-K lists cloud-only notes immediately without waiting for their contents")
+        library.search.stringValue = "Cloud-only search fixture"
+        library.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: library.search))
+        let downloadStart = ContinuousClock.now
+        await cloudIndexing?.value
+        let elapsed = ContinuousClock.now - downloadStart
+        print("BENCH simulated 8 cloud notes (300ms each): \(elapsed)")
+        try check(elapsed < .seconds(1.6) && !library.notes.contains(where: \.needsDownload), "Independent cloud reads overlap and finish")
+        try check(library.search.stringValue == "Cloud-only search fixture" && library.numberOfRows(in: library.table) == 1,
+                  "An iCloud title becomes searchable without reopening the picker")
+        try check(library.notes.filter { $0.url.path == cloudPath }.count == 1, "Downloaded title replaces the placeholder without duplicates")
+        choose(placeholder)
+        let cloudDeadline = ContinuousClock.now + .seconds(3)
+        while (pendingSwitch != nil || busy) && ContinuousClock.now < cloudDeadline { try await Task.sleep(for: .milliseconds(5)) }
+        try check(note?.id == cloud.id && note?.body == "Cloud text", "A cloud-only picker row opens the downloaded note")
+        scanNotes = realScan; readSwitchNote = initialReader
         try await present(sample, inTitle: false)
         window.orderOut(nil)
         try check(NSApp.activationPolicy() == .regular, "Vellum registers as a regular Dock app")

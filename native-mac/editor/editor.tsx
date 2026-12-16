@@ -16,6 +16,7 @@ let doc: Doc | null = null
 let baseline = ''
 let lastPosted = ''
 let mounting = false
+let fade: Animation | undefined
 let settings: Settings = { theme: 'system', fontSize: 14, fontFamily: 'sans' }
 const apply = () => {
   const html = document.documentElement
@@ -24,7 +25,7 @@ const apply = () => {
 }
 function paint() {
   const current = doc
-  flushSync(() => root.render(current ? <MuyaEditor key={current.key} ref={view} noteKey={current.key}
+  flushSync(() => root.render(current ? <MuyaEditor cacheParsedNotes ref={view} noteKey={current.key}
     markdown={current.body} fontSize={settings.fontSize} onChange={(body) => {
       const raw = body === baseline ? current.body : body
       if (mounting || current !== doc || raw === lastPosted) return
@@ -42,9 +43,10 @@ const api = {
       paint()
       baseline = view.current?.flush() ?? ''
       lastPosted = next.body
+      fade?.cancel()
       if (switching && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
         // Animation is presentation only: the new editor is already mounted and editable.
-        document.querySelector('.editor-host')?.animate([
+        fade = document.querySelector('.editor-host')?.animate([
           { opacity: .72 },
           { opacity: 1 }
         ], { duration: 140, easing: 'cubic-bezier(.2,.65,.35,1)' })

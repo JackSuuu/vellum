@@ -13,6 +13,7 @@ final class Preferences {
     let oldSettings: [String: Any]
     var vaultPath: String? { get { read("vault") as? String } set { write(newValue, for: "vault") } }
     var suggested: URL { (oldSettings["vaultPath"] as? String).flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) } ?? Self.defaultVault }
+    var currentFile: String? { get { read("currentFile") as? String } set { write(newValue, for: "currentFile") } }
     var current: String? { get { (read("current") ?? legacy["currentNoteId"]) as? String } set { write(newValue, for: "current") } }
     var pinned: Bool { get { bool("alwaysOnTop", true) } set { write(newValue, for: "alwaysOnTop") } }
     var newOnHotkey: Bool { get { bool("newNoteOnHotkey", true) } set { write(newValue, for: "newNoteOnHotkey") } }

@@ -36,9 +36,44 @@ import Foundation
         do { try vault.save(&stale); preconditionFailure("external edit overwritten") } catch VaultError.changed {}
         let read = try vault.list().first { $0.id == edited.id }
         precondition(read?.body == "Externally edited")
+        let cached = try vault.list()
+        let originalStamp = try edited.url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate!
+        let diskText = try String(contentsOf: edited.url, encoding: .utf8)
+        try diskText.replacingOccurrences(of: "Externally edited", with: "Externally pasted").write(to: edited.url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: originalStamp], ofItemAtPath: edited.url.path)
+        precondition(vault.readNote(at: edited.url, reusing: cached.first { $0.id == edited.id })?.body == "Externally pasted")
+        try FileManager.default.removeItem(at: second.url)
+        let reindexed = try vault.list(reusing: cached)
+        precondition(!reindexed.contains { $0.id == second.id } && reindexed.first { $0.id == edited.id }?.body == "Externally pasted")
         let custom = Template(id: "custom", name: "Journal", title: "{{weekday}}", content: "# {{title}}\n\n- [ ] First\n\t- [ ] Nested\n")
         let third = try vault.create(template: custom, now: now)
         precondition(third.body == "- [ ] First\n\t- [ ] Nested\n")
         print("PASS: title/body isolation, legacy/custom templates, tab Markdown, timestamps, filenames, conflict protection")
+        let scanVault = try Vault(root: root.appendingPathComponent("benchmark"))
+        let body = String(repeating: "- [ ] Test task for the indexing benchmark.\n", count: 350)
+        let scanTemplate = Template(id: "benchmark", name: "Benchmark", title: nil, content: body)
+        for index in 0..<35 { _ = try scanVault.create(template: scanTemplate, now: now.addingTimeInterval(Double(index * 60))) }
+        let snapshot = try scanVault.list()
+        let cloudOnly = snapshot[0]
+        let partlyOnline = try scanVault.index { $0 == cloudOnly.url }
+        precondition(partlyOnline.awaitingDownload == 1 && partlyOnline.notes.count == 34 && !partlyOnline.notes.contains { $0.id == cloudOnly.id })
+        var placeholder = partlyOnline.cloudNotes[0]
+        precondition(placeholder.needsDownload && placeholder.hasOnlyFilename && placeholder.url == cloudOnly.url)
+        do { try scanVault.save(&placeholder); preconditionFailure("wrote placeholder") } catch VaultError.notDownloaded {}
+        do { try scanVault.trash(placeholder); preconditionFailure("trashed placeholder") } catch VaultError.notDownloaded {}
+        let fullyOffline = try scanVault.index { _ in true }
+        precondition(fullyOffline.notes.isEmpty && fullyOffline.awaitingDownload == 35)
+        print("PASS: mixed and cloud-only indices skip deferred downloads")
+        var decoded = [Duration](), reused = [Duration]()
+        for _ in 0..<12 {
+            let cold = ContinuousClock.now
+            let coldRows = try scanVault.list()
+            decoded.append(ContinuousClock.now - cold)
+            let warm = ContinuousClock.now
+            let warmRows = try scanVault.list(reusing: snapshot)
+            reused.append(ContinuousClock.now - warm)
+            precondition(coldRows.map(\.id) == warmRows.map(\.id) && zip(coldRows, warmRows).allSatisfy { $0.body == $1.body })
+        }
+        print("BENCH vault-index samples: full=\(decoded) incremental=\(reused)")
     }
 }

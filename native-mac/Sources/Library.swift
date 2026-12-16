@@ -19,7 +19,12 @@ import AppKit
     let empty = NSTextField(labelWithString: "No notes match your search")
     let summary = NSTextField(labelWithString: "")
     var notes = [Note]() { didSet { if isViewLoaded { filter(keepSelection: true) } } }
-    var notice: String? { didSet { if isViewLoaded { filter(keepSelection: true) } } }
+    var notice: String? { didSet { if isViewLoaded { updateSummary() } } }
+    private var worker: Task<[Note], Never>?
+    private var generation = 0
+    private var filtering = false
+    private var pendingReturn = false
+    private var query = ""
     private var results = [Note]()
     private var terms = [Substring]()
     var newest = true
@@ -36,7 +41,7 @@ import AppKit
         }
         content.frame.size = NSSize(width: 390, height: 365)
         view = content
-        search.placeholderString = "Find a note…"
+        search.placeholderString = "Search titles and text…"
         search.setAccessibilityLabel("Search note titles and contents")
         search.sendsSearchStringImmediately = true
         search.delegate = self
@@ -69,10 +74,10 @@ import AppKit
         menu.addItem(trash); table.menu = menu
         filter()
     }
-    func focusSearch() { search.stringValue = ""; filter(); search.window?.makeFirstResponder(search) }
+    func focusSearch() { search.stringValue = ""; searchChanged(); search.window?.makeFirstResponder(search) }
     @objc private func toggleSort(_ button: NSButton) { newest.toggle(); button.title = newest ? "Newest" : "Oldest"; filter(keepSelection: true) }
-    @objc private func searchChanged() { filter() }
-    func controlTextDidChange(_ obj: Notification) { filter() }
+    @objc private func searchChanged() { if query != search.stringValue { filter() } }
+    func controlTextDidChange(_ obj: Notification) { searchChanged() }
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
         if textView.hasMarkedText() { return false }
         switch selector {
@@ -82,7 +87,9 @@ import AppKit
             let target = min(results.count - 1, max(0, table.selectedRow + step))
             table.selectRowIndexes(IndexSet(integer: target), byExtendingSelection: false); table.scrollRowToVisible(target)
             return true
-        case #selector(NSResponder.insertNewline(_:)): openResult(at: table.selectedRow); return true
+        case #selector(NSResponder.insertNewline(_:)):
+            if filtering { pendingReturn = true } else { openResult(at: table.selectedRow) }
+            return true
         case #selector(NSResponder.cancelOperation(_:)): close?(); return true
         default: return false
         }
@@ -99,23 +106,90 @@ import AppKit
     }
     private func filter(keepSelection: Bool = false) {
         let selected = keepSelection && results.indices.contains(table.selectedRow) ? results[table.selectedRow].id : nil
-        terms = search.stringValue.split(whereSeparator: \.isWhitespace)
-        results = notes.compactMap { note -> (Note, Int)? in
-            let titleHits = terms.filter { note.displayTitle.localizedStandardContains($0) }.count
-            guard titleHits == terms.count || terms.allSatisfy({ note.displayTitle.localizedStandardContains($0) || note.body.localizedStandardContains($0) }) else { return nil }
-            return (note, titleHits)
-        }.sorted { a, b in
-            if a.1 != b.1 { return a.1 > b.1 }
-            if a.0.created == b.0.created { return a.0.id < b.0.id }
-            return newest ? a.0.created > b.0.created : a.0.created < b.0.created
-        }.map(\.0)
+        generation &+= 1
+        worker?.cancel(); worker = nil
+        let ticket = generation, rows = notes, descending = newest
+        if !keepSelection || query != search.stringValue { pendingReturn = false }
+        query = search.stringValue
+        let words = query.split(whereSeparator: \.isWhitespace)
+        if rows.count <= 24 && rows.allSatisfy({ $0.body.utf8.count < 8192 && $0.title.utf8.count < 512 }) {
+            apply(Self.matches(rows, words, descending), words, selected)
+            return
+        }
+        // An old row must never receive Return or Trash for a new query.
+        filtering = true
+        if !results.isEmpty { results = []; table.reloadData() }
+        updateSummary()
+        let job = Task.detached(priority: .userInitiated) {
+            if words.isEmpty || rows.count < 256 { return Self.matches(rows, words, descending) }
+            // Parallelize full-text comparisons, retaining one deterministic global ranking.
+            let parts = await withTaskGroup(of: [Hit].self) { group in
+                let step = (rows.count + 3) / 4
+                for start in stride(from: 0, to: rows.count, by: step) {
+                    group.addTask { Self.score(rows, words, start..<min(rows.count, start + step)) }
+                }
+                var hits = [Hit]()
+                for await part in group { hits += part }
+                return hits
+            }
+            return Task.isCancelled ? [] : Self.ordered(parts, rows, descending)
+        }
+        worker = job
+        Task { [weak self] in
+            let found = await job.value
+            guard let self, self.generation == ticket else { return }
+            self.worker = nil
+            self.apply(found, words, selected)
+        }
+    }
+    nonisolated private static func matches(_ rows: [Note], _ words: [Substring], _ descending: Bool) -> [Note] {
+        ordered(score(rows, words, rows.indices), rows, descending)
+    }
+    private typealias Hit = (index: Int, score: Int)
+    nonisolated private static func score(_ rows: [Note], _ words: [Substring], _ range: Range<Int>) -> [Hit] {
+        var ranked = [Hit]()
+        ranked.reserveCapacity(range.count)
+        outer: for i in range {
+            if Task.isCancelled { return [] }
+            var score = 0
+            for word in words {
+                if rows[i].displayTitle.localizedStandardContains(word) { score += 1 }
+                else if !rows[i].body.localizedStandardContains(word) { continue outer }
+            }
+            ranked.append((i, score))
+        }
+        return ranked
+    }
+    nonisolated private static func ordered(_ hits: [Hit], _ rows: [Note], _ descending: Bool) -> [Note] {
+        let ranked = hits.sorted { a, b in
+            if a.score != b.score { return a.score > b.score }
+            let x = rows[a.index].created, y = rows[b.index].created
+            if x == y { return rows[a.index].id < rows[b.index].id }
+            return descending ? x > y : x < y
+        }
+        return ranked.map { rows[$0.index] }
+    }
+    private func apply(_ found: [Note], _ words: [Substring], _ selected: String?) {
+        filtering = false; terms = words; results = found
         table.reloadData()
         if !results.isEmpty {
             let row = selected.flatMap { id in results.firstIndex { $0.id == id } } ?? 0
             table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             table.scrollRowToVisible(row)
         }
+        updateSummary()
+        if pendingReturn {
+            pendingReturn = false
+            openResult(at: table.selectedRow)
+        }
+    }
+    func dismissSearch() {
+        generation &+= 1; worker?.cancel(); worker = nil
+        pendingReturn = false; filtering = false
+    }
+    private func updateSummary() {
         empty.isHidden = !results.isEmpty
+        if filtering { empty.stringValue = "Searching…"; summary.stringValue = "Esc  Close"; return }
         empty.stringValue = notice ?? (terms.isEmpty ? "No notes in this folder yet" : "No matches. Try a different word.")
         summary.stringValue = results.isEmpty ? "Esc  Close" : (notice ?? "\(results.count) \(results.count == 1 ? "note" : "notes")   ·   ↑ ↓ Select   ↵ Open   ⌘⌫ Trash")
     }
@@ -124,10 +198,13 @@ import AppKit
         let note = results[row]
         let title = NSTextField(labelWithString: note.displayTitle); title.font = .systemFont(ofSize: 13, weight: .semibold)
         title.lineBreakMode = .byTruncatingTail
-        let lines = note.body.split(whereSeparator: \.isNewline)
-        let relevant = lines.first { line in terms.contains { line.localizedStandardContains($0) } } ?? lines.first
-        let excerpt = relevant.map { String($0.prefix(140)).replacingOccurrences(of: #"^\s*(?:#{1,6}\s+|[-*+]\s+)(?:\[[ xX]\]\s+)?"#, with: "", options: .regularExpression) }
-        let subtitle = NSTextField(labelWithString: excerpt.flatMap { $0.isEmpty ? nil : $0 } ?? "No body text")
+        let preview = note.body.prefix(2048)
+        let first = preview.drop(while: \.isNewline).prefix(while: { !$0.isNewline })
+        let relevant = terms.isEmpty ? first : preview.split(whereSeparator: \.isNewline).first { line in
+            terms.contains { line.localizedStandardContains($0) }
+        } ?? first
+        let excerpt = String(relevant.prefix(140)).replacingOccurrences(of: #"^\s*(?:#{1,6}\s+|[-*+]\s+)(?:\[[ xX]\]\s+)?"#, with: "", options: .regularExpression)
+        let subtitle = NSTextField(labelWithString: note.needsDownload ? "iCloud · Opens after download" : excerpt.isEmpty ? "No body text" : excerpt)
         subtitle.lineBreakMode = .byTruncatingTail
         subtitle.font = .systemFont(ofSize: 11); subtitle.textColor = .secondaryLabelColor
         let stack = NSStackView(views: [title, subtitle]); stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 2

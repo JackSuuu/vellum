@@ -116,13 +116,14 @@ export interface MuyaEditorHandle {
 interface MuyaEditorProps {
   /** Changing the key loads a different note. */
   noteKey: string
+  cacheParsedNotes?: boolean
   markdown: string
   fontSize: number
   onChange: (markdown: string) => void
 }
 
 export const MuyaEditor = forwardRef<MuyaEditorHandle, MuyaEditorProps>(function MuyaEditor(
-  { noteKey, markdown, fontSize, onChange },
+  { noteKey, markdown, fontSize, onChange, cacheParsedNotes = false },
   ref
 ) {
   const hostRef = useRef<HTMLDivElement>(null)
@@ -229,14 +230,25 @@ export const MuyaEditor = forwardRef<MuyaEditorHandle, MuyaEditorProps>(function
   }, [])
 
   /* Load another note. */
+  // Per editor, in memory only. Cache exact Markdown, not note IDs: a remote
+  // revision must never inherit an earlier tree. getState returns a deep copy.
+  const parsed = useRef(new Map<string, ReturnType<Muya['getState']>>())
   const loadedKey = useRef(noteKey)
   useEffect(() => {
     const muya = muyaRef.current
     if (!muya || loadedKey.current === noteKey) return
     loadedKey.current = noteKey
-    muya.setContent(markdown)
+    const cache = parsed.current
+    const keep = cacheParsedNotes && markdown.length >= 1024 && markdown.length <= 65536
+    const prior = keep ? cache.get(markdown) : undefined
+    muya.setContent(prior ? structuredClone(prior) : markdown)
     muya.clearHistory()
-  }, [noteKey, markdown])
+    if (keep) {
+      cache.delete(markdown)
+      if (cache.size >= 6) cache.delete(cache.keys().next().value!)
+      cache.set(markdown, prior ?? muya.getState())
+    }
+  }, [noteKey, markdown, cacheParsedNotes])
 
   useEffect(() => {
     muyaRef.current?.setOptions({ fontSize }, true)
