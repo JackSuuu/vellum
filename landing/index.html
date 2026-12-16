@@ -10,7 +10,9 @@
     />
     <meta property="og:title" content="Vellum — quick notes, rendered as you type" />
     <meta property="og:description" content="A floating Markdown quick note for macOS. Press ⌘. anywhere and write." />
-    <meta property="og:image" content="/screenshot.png" />
+    <meta property="og:image" content="https://vellum-landing-page.vercel.app/native-search.png" />
+    <meta name="twitter:card" content="summary" />
+    <meta property="og:url" content="https://vellum-landing-page.vercel.app/" />
     <meta name="theme-color" content="#f6f5fb" />
     <link rel="icon" type="image/png" href="/favicon.png" />
     <link rel="apple-touch-icon" href="/icon.png" />
@@ -328,7 +330,8 @@
       .raw {
         font: 15px/1.8 ui-monospace, 'SF Mono', Menlo, monospace;
         color: var(--ink-2);
-        white-space: pre;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
       }
       .rendered h4 {
         margin: 0 0 4px;
@@ -389,6 +392,14 @@
         gap: 6px;
       }
 
+      .preview-link { display: inline-block; margin-top: 20px; color: var(--accent-ink); font-size: 15px; font-weight: 600; text-underline-offset: 4px; }
+      #native { scroll-margin-top: 88px; display: grid; align-items: center; grid-template-columns: 1.15fr 1fr; gap: 32px; background: linear-gradient(120deg,#eeebff,#e4f3ff); border-radius: 30px; padding: clamp(24px,5vw,60px); }
+      #native img { width: 100%; max-width: 410px; height: auto; justify-self: center; }
+      #native h2 { margin-bottom: 18px; }
+      #native p { color: var(--ink-2); font-size: 17px; line-height: 1.55; margin: 0 0 20px; }
+      #native small { display: block; margin-top: 14px; color: var(--ink-2); line-height: 1.6; }
+      #native small a { color: var(--accent-ink); }
+      @media (max-width: 760px) { #native { grid-template-columns: 1fr; gap: 18px; } }
       /* download band */
       .band {
         margin: 40px 0 80px;
@@ -534,6 +545,7 @@
             </a>
             <span class="cta-note">Free · macOS 11+ · Windows &amp; Linux too</span>
           </div>
+          <a class="preview-link" href="#native">Try the native Mac preview · 0.2.15 ↓</a>
         </div>
 
         <div class="window reveal">
@@ -543,6 +555,18 @@
       </div>
 
       <!-- --------------------------------------------------------- features -->
+      <section id="native" aria-labelledby="native-title">
+        <div>
+          <div class="eyebrow">Mac preview · 0.2.15</div>
+          <h2 id="native-title">Find a note while iCloud catches up.</h2>
+          <p>Press <kbd>⌘</kbd> <kbd>K</kbd> and start typing. Vellum searches titles and text on your Mac while it downloads more notes from iCloud.</p>
+          <p>When you reopen Vellum, it can load your last local note before it finishes scanning the folder.</p>
+          <a class="button" href="https://github.com/JackSuuu/vellum/releases/download/native-v0.2.15/Vellum-Native-0.2.15-mac-arm64.zip" data-download>Download preview ↓</a>
+          <small>Apple silicon · macOS 14+ · ZIP<br />Ad-hoc signed, not notarized. <a href="https://github.com/JackSuuu/vellum/releases/tag/native-v0.2.15">Release notes</a></small>
+        </div>
+        <img src="/native-search.png" width="1348" height="1492" alt="Vellum Native finds acoustics in a note title and in the text of another note." />
+      </section>
+
       <section id="features">
         <div class="eyebrow">Why Vellum</div>
         <h2>Out of the way until you need it. Then it is right there.</h2>
@@ -632,7 +656,7 @@
       <div class="band reveal" id="download">
         <img src="/icon.png" alt="" />
         <h2>Keep a note one keystroke away.</h2>
-        <p>Vellum is free. Download it, press ⌘. and start writing.</p>
+        <p>Stable release · 1.0.6</p>
         <!-- Stable links: the asset names are fixed, so these never have to change. -->
         <div class="platforms">
           <a class="button" href="https://github.com/JackSuuu/vellum/releases/latest/download/Vellum-arm64.dmg" data-download>macOS · Apple silicon</a>
@@ -640,6 +664,7 @@
           <a class="button ghost" href="https://github.com/JackSuuu/vellum/releases/latest/download/Vellum-Setup.exe" data-download>Windows</a>
           <a class="button ghost" href="https://github.com/JackSuuu/vellum/releases/latest/download/Vellum-x86_64.AppImage" data-download>Linux</a>
         </div>
+        <a class="preview-link" style="color:#ddd6ff" href="#native">Looking for the native Mac preview?</a>
         <p class="install-note">First launch? macOS will say the app is from an unidentified developer — right-click the app in <code>/Applications</code> and choose <strong>Open</strong>, then confirm. It is open source and only ad-hoc signed.</p>
       </div>
     </main>
