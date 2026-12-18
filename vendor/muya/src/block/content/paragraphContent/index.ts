@@ -258,6 +258,32 @@ class ParagraphContent extends Format {
             this.scrollPage.updateRefLinkAndImage(label);
     }
 
+    // An empty paragraph in front of a list has no previous block to merge
+    // into. Remove just that paragraph, not the first item's list marker.
+    private _dropLeadingBlank(event: Event): boolean {
+        if (isKeyboardEvent(event) && (event.isComposing || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey))
+            return false;
+        const first = this.scrollPage?.children.head;
+        if (!first?.isParent() || first.blockName !== 'paragraph' || !first.next?.isParent())
+            return false;
+        const blank = first.firstContentInDescendant();
+        if (!blank || blank.text !== '')
+            return false;
+        const following = first.next.firstContentInDescendant();
+        if (!following || (this !== blank && this !== following))
+            return false;
+        event.preventDefault();
+        first.remove();
+        following.setCursor(0, 0, true);
+        return true;
+    }
+
+    override deleteHandler(event: KeyboardEvent) {
+        if (this.text === '' && this.parent === this.scrollPage?.children.head && this.isCollapsed && this._dropLeadingBlank(event))
+            return;
+        super.deleteHandler(event);
+    }
+
     override backspaceHandler(event: Event) {
         const { start, end } = this.getCursor()!;
         const { eventCenter } = this.muya;
@@ -267,6 +293,8 @@ class ParagraphContent extends Format {
             return;
         }
 
+        if (this.isCollapsed && this._dropLeadingBlank(event))
+            return;
         event.preventDefault();
         const type = this._paragraphParentType();
 

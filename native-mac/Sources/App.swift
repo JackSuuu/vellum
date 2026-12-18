@@ -1000,6 +1000,46 @@ import AppKit
         note = original; updateWordCount()
         try await Task.sleep(for: .milliseconds(100))
         try check(noteInfo.stringValue == "0 words", "Late counts cannot leak across switches")
+        let leading = try await editor.ask("""
+            const api = vellumEditor, m = window.__muya;
+            const body = '- [x] First\\n\\t- [ ] Nested';
+            api.load({key:'leading-test',body});
+            const list = m.getState(), container = document.querySelector('.mu-container');
+            const initial = list.map(x=>x.name).join(',');
+            const gap = container.querySelector('li p').getBoundingClientRect().top - container.getBoundingClientRect().top;
+            const press = (el,key) => {
+                el = el.querySelector('[contenteditable=true],.mu-paragraph-content') || el;
+                const text = document.createTreeWalker(el,NodeFilter.SHOW_TEXT).nextNode() || el;
+                document.getSelection().setBaseAndExtent(text,0,text,0);
+                el.dispatchEvent(new KeyboardEvent('keydown',{key,code:key,bubbles:true,cancelable:true}));
+                m.flush();
+            };
+            const check = (selector, key) => {
+                m.setContent([{name:'paragraph',text:''},...structuredClone(list)]);
+                const target = container.querySelector(selector);
+                press(target,key);
+                return JSON.stringify(m.getState()) === JSON.stringify(list);
+            };
+            const first = check(':scope > p','Backspace');
+            const second = check('li p','Backspace');
+            const forward = check(':scope > p','Delete');
+            m.undo(); m.flush();
+            const undo = m.getState()[0].name === 'paragraph' && m.getState()[0].text === '' && m.getState().length === 2;
+            m.setContent([{name:'paragraph',text:'keep'},...structuredClone(list)]);
+            press(container.querySelector(':scope > p'),'Backspace');
+            const safe = m.getState()[0].text === 'keep';
+            m.setContent([{name:'paragraph',text:''}]);
+            press(container.querySelector(':scope > p'),'Backspace');
+            const single = m.getState().length === 1;
+            return {initial,gap,first,second,forward,undo,safe,single};
+            """) as? [String:Any] ?? [:]
+        print("LEADING",leading)
+        try check(leading["undo"] as? Bool == true && leading["safe"] as? Bool == true && leading["single"] as? Bool == true,
+                  "Blank removal supports undo and leaves a nonempty or sole paragraph intact")
+        try check((leading["gap"] as? Double ?? 100) <= 11, "First task starts at the normal editor inset")
+        try check(leading["first"] as? Bool == true && leading["second"] as? Bool == true && leading["forward"] as? Bool == true,
+                  "Deleting an empty first paragraph preserves the checked list and nested items")
+        try await present(original, inTitle: true)
         title.stringValue = "中文 title — only in frontmatter"
         textDidChange(Notification(name: NSText.didChangeNotification, object: title.text))
         try check(title.text.focusRingType == .none && !title.text.drawsBackground && title.text.isEditable,
@@ -1242,8 +1282,30 @@ import AppKit
         let darkPaper = try await editor.ask("return getComputedStyle(document.body).backgroundColor") as? String
         try check(darkPaper == "rgb(28, 28, 32)", "WebKit applies the original graphite palette")
         if let directory { try await capture(window.windowNumber, directory.appendingPathComponent("dark.png").path) }
-
+        var longPaper = sample
+        longPaper.body = String(repeating: "Scroll test paragraph.\n\n", count: 90)
+        try await present(longPaper, inTitle: false)
+        for theme in ["dark", "light", "system"] {
+            preferences.theme = theme; updateAppearance()
+            try await Task.sleep(for: .milliseconds(100))
+            let hidden = try await editor.ask("""
+                const root = document.scrollingElement;
+                const invisible = () => CSS.supports('scrollbar-width', 'none')
+                    ? getComputedStyle(root).scrollbarWidth === 'none'
+                    : getComputedStyle(root, '::-webkit-scrollbar').display === 'none';
+                root.scrollTop = 0;
+                await new Promise(requestAnimationFrame);
+                if (!invisible() || root.clientWidth !== innerWidth) return false;
+                root.scrollTop = 450;
+                await new Promise(requestAnimationFrame);
+                return invisible() && root.scrollTop > 0 && root.clientWidth === innerWidth
+                    && !['hidden','clip'].includes(getComputedStyle(root).overflowY);
+                """) as? Bool
+            if let directory { try await capture(window.windowNumber, directory.appendingPathComponent("scroll-\(theme).png").path) }
+            try check(hidden == true, "No visible scrollbar or gutter while scrolling in \(theme) mode")
+        }
         preferences.theme = "light"; updateAppearance()
+        try await present(sample, inTitle: false)
         library.currentID = fresh.id
         var longTitle = titleMatch; longTitle.title = "Acoustics and recording notes with an unusually long title that should truncate"
         library.notes = [bodyMatch, longTitle, note!]

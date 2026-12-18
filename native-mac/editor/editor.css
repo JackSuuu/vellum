@@ -2,6 +2,7 @@
 
 html:root {
   color-scheme: light;
+  scrollbar-width: none;
   --paper: #ececee;
   --ink: #2b2b2e;
   --muted: #5f6068;
@@ -43,6 +44,8 @@ html:root[data-theme=dark] {
     --paper: #1c1c20; --ink: #e8e8ed; --muted: #b9bac1; --accent: #8993ee; --ink-3: #92939e;
   }
 }
+/* Hide only the document indicator. Keep wheel, trackpad and keyboard scrolling. */
+html::-webkit-scrollbar, body::-webkit-scrollbar { display: none; width: 0; height: 0; }
 html, body, #editor, .editor-host { margin: 0; min-height: 100vh; }
 body { background: var(--paper); color: var(--ink); -webkit-user-select: text; }
 #editor .mu-editor { font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
@@ -52,6 +55,7 @@ html[data-font=serif] #editor .mu-editor { font-family: Georgia, 'Songti SC', se
   max-width: calc(65ch + 44px); margin-inline: 0 auto; overflow-wrap: anywhere;
 }
 #editor .mu-container :is(h1, h2, h3) { letter-spacing: -.014em; }
+#editor .mu-container > :is(ul, ol):first-child { margin-block-start: 0; }
 #editor .mu-container a { text-underline-offset: .19em; }
 /* WebKit uses a span; Chromium uses an input. Keep both renderers visually identical. */
 #editor .editor-host .mu-task-list { padding-inline-start: 30px; margin-inline-start: 0; }

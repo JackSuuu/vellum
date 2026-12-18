@@ -22,3 +22,6 @@ else is unmodified except:
 5. `src/state/stateToMarkdown.ts`, `src/utils/indentation.ts`,
    `src/types.ts` — port upstream's tab list indentation so nested lists are
    written with one tab per level (Obsidian's format) instead of spaces.
+6. `src/block/content/paragraphContent/index.ts` — remove an empty first
+   paragraph on Backspace or forward Delete without merging the next task
+   into it. Keep the sole paragraph of an empty document editable.
